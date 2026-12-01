@@ -165,10 +165,18 @@ s.208 的两台服务器已复刻到 s.205 与 s.206：
 | 域名 | Zone | 绑定方式 |
 |---|---|---|
 | `s.208.dpdns.org` | `208.dpdns.org`（S208 账号） | Worker Custom Domain（原已配置） |
-| `s.205.dpdns.org` | `205.dpdns.org`（A 账号） | Worker Route `s.205.dpdns.org/* → cloudssh`；复用已有 `*.205.dpdns.org` 通配 CNAME |
+| `s.205.dpdns.org` | `205.dpdns.org`（A 账号） | Worker Route `s.205.dpdns.org/* → cloudssh` + proxied AAAA `s.205.dpdns.org → 100::`（2026-12-01 修复后，不再依赖通配 CNAME） |
 | `s.206.dpdns.org` | `206.dpdns.org`（B 账号） | Worker Route `s.206.dpdns.org/* → cloudssh`；新建 proxied AAAA 记录 `s.206.dpdns.org → 100::` |
 
-注意：Cloudflare 不允许在已有 CNAME 的主机名上创建 Custom Domain，所以 A 站用 Route；B 站用 originless AAAA 占位记录配 Route。
+注意：Cloudflare 不允许在已有 CNAME 的主机名上创建 Custom Domain，所以三站均用 Route 或 Custom Domain 组合，而非纯 Custom Domain。
+
+**2026-12-01 故障记录（s.205 无法访问）**：`*.205.dpdns.org` 的通配 CNAME 指向 Tunnel `9bb53a13-...`（名称 `51`），该 Tunnel 状态为 `down`。s.205 原先没有自己的明确 DNS 记录，访问完全依赖通配 CNAME + Worker Route；从部分网络路径无法访问。修复方式为新增明确 DNS 记录 `s.205.dpdns.org AAAA 100:: proxied=true`（与 s.206 一致），消除对 down Tunnel 的依赖。核查命令：
+```
+GET /client/v4/zones/<zone_id>/workers/routes
+GET /client/v4/zones/<zone_id>/dns_records?name=s.205.dpdns.org
+GET /client/v4/accounts/<account_id>/cfd_tunnel?per_page=50   # 看隧道 status
+```
+诊断要点：状态码 200 不等于链路健康，必须同时核对实际返回内容（`title=CloudSSH`、`/api/config` 字段）与 DNS 记录是否命中 down 的 Tunnel。
 
 ---
 
@@ -182,6 +190,8 @@ s.208 的两台服务器已复刻到 s.205 与 s.206：
 | `git push` 连接重置 | 本环境 github.com 直连不稳定 | 用 Contents API（见 4.3） |
 | 登录报 `Forbidden origin` / `Invalid key format` | 缺 Origin 头 / 提交明文密码而非 PBKDF2 key | 见 5.3 登录流程 |
 | Secret 被覆盖 | 同名 var 与 secret 共存 | 确保 `REQUIRE_AUTH` 只用 var、`ADMIN_PASSWORD_HASH` 只用 secret |
+| 某域名部分网络可访问、部分不可访问 | Worker Route 与 down 状态 Tunnel 的通配 CNAME 共存，DNS 解析路径不一致 | 为该 hostname 添加明确 AAAA `100::` proxied 记录覆盖通配 CNAME（见第 6 节故障记录）；核查 Tunnel status |
+| 状态码 200 但内容不对 | 通配 CNAME 把请求导向其他 Worker 或默认页 | 验证返回内容 `title=CloudSSH`、`/api/config` 的 `authMode=password`，而非只看 HTTP 状态码 |
 
 ---
 
