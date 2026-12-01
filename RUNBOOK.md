@@ -189,7 +189,7 @@ GET /client/v4/accounts/<account_id>/cfd_tunnel?per_page=50   # 看隧道 status
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 部署后 `REQUIRE_AUTH=false` | 有旁路 `wrangler deploy` 未带 `--var`，或有人改了 wrangler.toml | 检查 CF 部署记录是否有 `author_email`；重跑 `deploy-account.yml`；不要改 wrangler.toml |
-| 2026-12-01 实际案例：s.208 强制登录失效 | 两次带 `author_email=13619448855@qq.com` 的本地 `wrangler deploy` 覆盖了 Actions 部署，把 `REQUIRE_AUTH` 打回 `false`；`/api/config` 显示 `githubAuthRequired=false` | 触发 `gh workflow run deploy-account.yml --repo SKLDFHIENM/CloudSSH-208 --ref main` 恢复；部署后 Verify bindings 通过、`githubAuthRequired=true` 即修复。**结论：部署必须全部走 GitHub Actions，不要在本地执行 wrangler deploy** |
+| 2026-12-01 实际案例：s.208 强制登录反复失效（至少 3 次） | 带 `author_email=13619448855@qq.com` 的本地 `wrangler deploy` 反复覆盖 Actions 部署，把 `REQUIRE_AUTH` 打回 `false`。发生时间 UTC 05:50、07:53、11:18，间隔不固定；每次修复后仍会再次发生。`/api/config` 显示 `githubAuthRequired=false` | 触发 `gh workflow run deploy-account.yml --repo SKLDFHIENM/CloudSSH-208 --ref main` 恢复；部署后 Verify bindings 通过、`githubAuthRequired=true` 即修复。**根因是存在一个持续的本地/外部部署源，必须由用户定位并停用；单纯重跑部署只能治标**。结论：部署必须全部走 GitHub Actions，不要在本地执行 wrangler deploy |
 | 同步报 `unrelated histories` | 普通仓库首次 merge | 确认 `sync-upstream-standalone.yml` 含 `--allow-unrelated-histories` |
 | 同步报 404 `workflow not found on default branch` | `gh workflow run` 未指定仓库，被推断到 upstream | 命令加 `--repo "$GITHUB_REPOSITORY"` |
 | `git push` 连接重置 | 本环境 github.com 直连不稳定 | 用 Contents API（见 4.3） |
