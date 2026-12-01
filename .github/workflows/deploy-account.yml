@@ -1,0 +1,91 @@
+name: Deploy CloudSSH (single account)
+
+# 单账号部署：每个仓库只存本账号凭证，从结构上杜绝跨账号覆盖。
+# wrangler.toml 与上游保持一致，强制登录由 --var 注入，不修改源码。
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - ".github/workflows/**"
+      - "**/*.md"
+      - "LICENSE"
+      - "NOTICE"
+      - "docs/**"
+      - ".gitignore"
+      - ".gitleaks.toml"
+      - ".yamllint"
+      - "AGENTS.md"
+      - "**/*.png"
+      - "**/*.jpg"
+      - "**/*.jpeg"
+      - "**/*.gif"
+      - "**/*.svg"
+  workflow_dispatch:
+
+concurrency:
+  group: cloudssh-deploy-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "11.8.0"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm run build:frontend
+
+      # 不修改 wrangler.toml；强制登录仅在部署时注入。
+      - name: Deploy Worker (force auth via --var)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: pnpm exec wrangler deploy --var "REQUIRE_AUTH:true"
+
+      - name: Set admin password hash secret
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          ADMIN_HASH: ${{ secrets.ADMIN_PASSWORD_HASH }}
+        run: printf '%s' "$ADMIN_HASH" | pnpm exec wrangler secret put ADMIN_PASSWORD_HASH
+
+      # 回读校验：防止“以为生效、实际被覆盖”；不打印任何 secret 值。
+      - name: Verify bindings
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          resp="$(curl -fsS \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/cloudssh/bindings")"
+          if ! echo "$resp" | jq -e '
+            ([.result[] | select(.name=="REQUIRE_AUTH"    and .text=="true")] | length == 1) and
+            ([.result[] | select(.name=="DEBUG_MODE"     and .text=="false")] | length == 1) and
+            ([.result[] | select(.name=="IDLE_TIMEOUT"   and .text=="30m")]   | length == 1) and
+            ([.result[] | select(.name=="ADMIN_PASSWORD_HASH" and .type=="secret_text")] | length == 1)
+          ' >/dev/null; then
+            echo "::error title=绑定校验失败::强制登录或未生效，请检查是否存在其他部署入口"
+            echo "$resp" | jq '[.result[] | select(.type=="plain_text") | {name,text}] +
+                               [.result[] | select(.type=="secret_text") | {name,type}]' >&2
+            exit 1
+          fi
+          echo "::notice title=绑定校验通过::REQUIRE_AUTH=true / DEBUG_MODE=false / IDLE_TIMEOUT=30m / ADMIN_PASSWORD_HASH=secret_text"
