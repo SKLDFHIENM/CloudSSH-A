@@ -5,6 +5,60 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.13.2] - 2026-11-29
+
+### Added
+
+- **Windows 远程桌面证书原地换信**：设备证书指纹变更时，支持在核对新旧 SHA-256 指纹后原地点击「更新指纹并连接」，不删除设备或断开已有连接器绑定，并关联设备修订推进与受控重连。
+- **Windows 桌面首帧前协议与回程诊断**：在发生激活超时或首帧前断开时保留结束来源和最后观测的 FreeRDP 原生状态；公网直连中继停在 `NLA / PUB_KEY_AUTH` 时展示 CredSSP 绑定写入确认、绑定后入站及原生回复解析状态，并支持在已有租约刷新期间采样中继 TCP 读取与转发进度。关联 Issue：[#201](https://github.com/newbietan/CloudSSH/issues/201)。
+
+### Fixed
+
+- **Windows Server 2025 TLS 1.3 兼容性**：为随包 LibreSSL 4.3.3 的 TLS 1.3 `ClientHello` 补齐 `psk_key_exchange_modes`（`psk_dhe_ke`）扩展，解决部分 Windows Server 2025 在 TLS 1.3 CredSSP `PUB_KEY_AUTH` 阶段静默挂起直至激活超时的问题，仍保持 TLS 1.3 与 NLA 不降级。
+- **Windows 桌面 NTLMv2 客户端响应**：按 MS-NLMP §3.3.2 使用 AV 列表实际写入长度（含结束项 `MsvAvEOL`）加 `Z(4)` 签发 WinPR 客户端 NTLMv2 响应，修复部分主机或参考验证端在 TLS 1.2/1.3 下的 CredSSP 认证兼容性。
+- **公网 TCP 中继服务名与激活时限**：公网直连走 Worker 中继时向 FreeRDP 传入规范主机作为 `/server-name`（正确构造 `TERMSRV/<主机>` 与域名 SNI）；将原生激活与连接预算延长至 `/timeout:45000` 并关闭未编入的 RDP-UDP 多传输宣告（`-multitransport`）。
+
+### Changed
+
+- **文档精简与结构重组**：精简 [README.md](README.md) / [README_en.md](README_en.md) 功能清单与部署说明，将 Windows 远程桌面、Cloudflare 隧道、SSH 跳板、一次性分享、Cloudflare SSH CA 与 AI 助手独立归入「使用指南」，更新架构图与目录树；精简 [RDP 文档](docs/rdp.md) 兼容与诊断说明，并在 [连接器指南](docs/rdp-peer.md) 补充代理 TUN/对称 NAT、云安全组入站 UDP 及站点信令连通性排查指引。
+
+## [2.13.1] - 2026-11-27
+
+### Added
+
+- **MCP 个人密钥轮换**：已配置的账户可在「外部 AI 助手 MCP 设置」中手动轮换。旧密钥立即失效，没有宽限期；服务器权限、Cloudflare Access Service Token 和操作记录不变。轮换后请重新复制配置并更新所有客户端。无须数据库迁移，详见 [MCP 指南](docs/mcp.md)。
+
+### Changed
+
+- **MCP 配置导出**：移除「查看配置」和明文预览，仅在用户明确点击「复制 MCP 配置」时读取凭据。
+- **设置保存状态**：编辑已有设置时，未修改或改回原值都会禁用保存按钮，不发送重复保存请求；新建流程不变。
+- **分享弹窗**：精简链接是临时访问凭证的提示，保留创建前的主机指纹校验。
+
+### Fixed
+
+- **MCP 操作日志筛选栏**：窄屏或放大字号时，「服务器」标签保持完整单行，空间不足时筛选控件换行。
+
+## [2.13.0] - 2026-11-26
+
+### Added
+
+- **Windows WebRTC 直连**：浏览器优先通过目标 Windows 上的连接器访问桌面，Worker 负责授权和信令，不转发直连桌面流量。「连接器」模式无需公网地址或入站 RDP 端口，没有备用中继；已有公网直连和 Cloudflare Tunnel 配置也可启用 WebRTC，不需要迁移。关联 Issue：[#201](https://github.com/newbietan/CloudSSH/issues/201)。
+- **站内下载与自动绑定**：从「WebRTC直连配置」下载设备专用 Windows x64 ZIP，完整解压后运行安装器，服务上线即自动绑定。无需配对码、网页再次确认或配置额外 Worker Secret；正式站提供官方发布的 Windows x64 安装包，Windows 登录密码不进入安装包。详见 [Windows 连接器指南](docs/rdp-peer.md)。
+
+### Changed
+
+- **桌面选路与延迟显示**：「打开桌面」优先 WebRTC；只有在发送 RDP 字节前直连建立失败，才静默切回该设备已配置的公网或隧道中继，不重复发起 Windows 登录。工具栏优先显示 WebRTC 线路 RTT，无近期数据时标明「通道」；中继单独标识。点击可查看通道近期峰值、浏览器待读取峰值和 Windows 上报的 RDP 平均延迟，不拿排队尖峰冒充线路 RTT。
+- **站内弹窗风格统一**：添加服务器、AI 配置、MCP、Windows 引导、认证和编辑等复用同一套主题面板、标题栏与遮罩；保留各主题材质及移动 Liquid Glass 的实底。安装引导只显示当前步骤，时效和校验说明收在「安装须知」，测试包的未签名警示仍直接可见。
+
+### Fixed
+
+- **WebRTC 直连预检**：浏览器和 Windows 连接器支持 Cloudflare STUN 的备用 UDP 53 端口；对等访问受限时仍按配置静默回退。预检失败时可从本地 Console 核对阶段、用时与 ICE 状态，不记录地址、票据或凭据。
+- **WebRTC 交互排队**：Windows 连接器按当前 SCTP 拥塞窗口限制读入发送队列的数据，浏览器更早确认直连已读取的字节。减少弱网下画面突发积压，不改可靠传输、1 MiB 上限、分辨率或中继策略。
+
+### Security
+
+- **Windows 连接凭据**：`connect` 只返回与当前连接和浏览器临时密钥绑定的加密登录封装，不再在响应正文中返回明文用户名、域或密码。选定线路后才在浏览器内存解密供 FreeRDP 使用；旧页面需刷新，既有会话信任和续租协议不变。
+
 ## [2.12.6] - 2026-11-25
 
 ### Added
