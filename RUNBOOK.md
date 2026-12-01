@@ -91,6 +91,10 @@ gh workflow run sync-upstream-standalone.yml --repo SKLDFHIENM/CloudSSH-208 --re
 
 同步工作流在 `changed=false`（已是最新）时不会触发部署，这是正确行为。
 
+**触发时效的重要事实（2026-12-01 核实）**：三个仓库的同步都不是"上游一更新就立即触发"，而是 `schedule: cron '20 20 * * *'`（北京时间 04:20）+ `workflow_dispatch`。上游推送代码不会发 webhook 到这些仓库。上游更新后，通常在下一个定时周期（次日 04:20）拉取；需要立即同步则手动触发。A 的定时执行还依赖 `vars.AUTO_SYNC_UPSTREAM=true`（已设置）；手动触发不受该变量限制。
+
+**配置持久性（2026-12-01 端到端验证）**：手动触发 A 的 `Sync upstream` → success → `deploy-on-sync.yml` 经 `workflow_run` 自动触发 `deploy-account.yml` → success → 绑定复核 `REQUIRE_AUTH=true`、`ADMIN_PASSWORD_HASH=secret_text`。`wrangler.toml` 与上游一致为 `false`，Secrets 存于 GitHub 不在代码中，DO 用户数据独立——上游代码同步不会丢失任何配置。唯一风险是本地 `wrangler deploy` 覆盖。
+
 ### 4.3 绕过本地网络限制推送文件
 
 若 `git push` 报 `Recv failure: Connection was reset`，用 Contents API 直推（现场取 SHA，不要硬编码）：
@@ -185,6 +189,7 @@ GET /client/v4/accounts/<account_id>/cfd_tunnel?per_page=50   # 看隧道 status
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 部署后 `REQUIRE_AUTH=false` | 有旁路 `wrangler deploy` 未带 `--var`，或有人改了 wrangler.toml | 检查 CF 部署记录是否有 `author_email`；重跑 `deploy-account.yml`；不要改 wrangler.toml |
+| 2026-12-01 实际案例：s.208 强制登录失效 | 两次带 `author_email=13619448855@qq.com` 的本地 `wrangler deploy` 覆盖了 Actions 部署，把 `REQUIRE_AUTH` 打回 `false`；`/api/config` 显示 `githubAuthRequired=false` | 触发 `gh workflow run deploy-account.yml --repo SKLDFHIENM/CloudSSH-208 --ref main` 恢复；部署后 Verify bindings 通过、`githubAuthRequired=true` 即修复。**结论：部署必须全部走 GitHub Actions，不要在本地执行 wrangler deploy** |
 | 同步报 `unrelated histories` | 普通仓库首次 merge | 确认 `sync-upstream-standalone.yml` 含 `--allow-unrelated-histories` |
 | 同步报 404 `workflow not found on default branch` | `gh workflow run` 未指定仓库，被推断到 upstream | 命令加 `--repo "$GITHUB_REPOSITORY"` |
 | `git push` 连接重置 | 本环境 github.com 直连不稳定 | 用 Contents API（见 4.3） |
