@@ -1,0 +1,69 @@
+name: Deploy CloudSSH (multi-account)
+
+# 上游同步后自动部署到两个 Cloudflare 账号。
+# 敏感值全部来自 GitHub Secrets，源码与 README 中不含任何明文凭证。
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: cloudssh-deploy-multi
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to ${{ matrix.account }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - account: a
+            api_token_secret: CF_API_TOKEN_A
+            account_id_secret: CF_ACCOUNT_ID_A
+            admin_hash_secret: ADMIN_PASSWORD_HASH_A
+          - account: b
+            api_token_secret: CF_API_TOKEN_B
+            account_id_secret: CF_ACCOUNT_ID_B
+            admin_hash_secret: ADMIN_PASSWORD_HASH_B
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "11.8.0"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm run build:frontend
+
+      - name: Deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets[matrix.api_token_secret] }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets[matrix.account_id_secret] }}
+        run: pnpm exec wrangler deploy
+
+      - name: Set admin password hash secret
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets[matrix.api_token_secret] }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets[matrix.account_id_secret] }}
+          ADMIN_HASH: ${{ secrets[matrix.admin_hash_secret] }}
+        run: printf '%s' "$ADMIN_HASH" | pnpm exec wrangler secret put ADMIN_PASSWORD_HASH
