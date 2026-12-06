@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.4] - 2026-12-05
+
+### Fixed
+
+- **OpenCode Go 会话头覆盖范围**：同一官方 HTTPS 来源下，`/inference/go/v1` 和 `/inference/go/openai/v1` 等同结构版本路径均自动发送 `x-opencode-session` 和 CloudSSH `User-Agent`。不改写请求地址、不切换入口，其他服务商不受影响。补齐请求头不代表所有路径都支持 Responses。关联 Issue：[#225](https://github.com/newbietan/CloudSSH/issues/225)。
+
+## [2.14.3] - 2026-12-05
+
+### Added
+
+- **Agent 服务商预设**：在同一个标准 Responses 客户端中集中处理已知服务商的专用请求头。默认请求、运维提示词、SSH/SFTP 工具和数据库保持不变。
+
+### Fixed
+
+- **OpenCode Go 会话头**：在 AI 配置中使用官方基址 `https://opencode.ai/inference/go/openai/v1` 时，自动发送 `x-opencode-session`，不再需要手填请求头。同一对话的多轮、工具续接和重试复用会话标识，其他基址不受影响。详见 [Agent 接入说明](docs/agent-context-memory.md#opencode-go)。关联 Issue：[#225](https://github.com/newbietan/CloudSSH/issues/225)。
+
 ## [2.14.2] - 2026-12-04
 
 ### Added
