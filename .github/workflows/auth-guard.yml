@@ -1,0 +1,100 @@
+name: Auth guard (force admin password login)
+
+# 专有文件（上游不存在）：定时回读线上 /api/config，异常自动触发 deploy-account.yml 自愈。
+# 只读公开配置 + 调用既有部署工作流；不改 wrangler.toml、不改源码、不打印任何 secret。
+# 仓库名与域名硬绑定，三份文件字节级一致，结构上杜绝跨站错配。
+on:
+  schedule:
+    - cron: "17 * * * *"   # 每小时第 17 分钟，错开整点
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: auth-guard-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Resolve site URL
+        id: site
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REPOSITORY" in
+            SKLDFHIENM/CloudSSH-A)   echo "url=https://s.205.dpdns.org" >> "$GITHUB_OUTPUT" ;;
+            SKLDFHIENM/CloudSSH-B)   echo "url=https://s.206.dpdns.org" >> "$GITHUB_OUTPUT" ;;
+            SKLDFHIENM/CloudSSH-208) echo "url=https://s.208.dpdns.org" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error title=仓库映射失败::未识别的仓库 $GITHUB_REPOSITORY"; exit 1 ;;
+          esac
+
+      - name: Check live auth config
+        id: check
+        env:
+          URL: ${{ steps.site.outputs.url }}
+        run: |
+          set -euo pipefail
+          if resp="$(curl -fsS --max-time 25 "$URL/api/config" 2>/dev/null)"; then
+            echo "$resp" | jq '{githubAuthRequired, authMode, passwordHashInvalid}'
+            if echo "$resp" | jq -e '.githubAuthRequired == true and .authMode == "password"' >/dev/null; then
+              echo "healthy=true" >> "$GITHUB_OUTPUT"
+              echo "::notice title=巡检通过::$URL 强制密码登录正常"
+            else
+              echo "healthy=false" >> "$GITHUB_OUTPUT"
+              echo "::warning title=巡检异常::$URL 强制登录配置异常，准备自愈"
+            fi
+          else
+            echo "healthy=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=巡检异常::无法读取 $URL/api/config，准备自愈"
+          fi
+
+      - name: Trigger self-heal deploy
+        if: steps.check.outputs.healthy != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "::notice title=自愈触发::调用 deploy-account.yml 重新注入 REQUIRE_AUTH=true"
+          gh workflow run deploy-account.yml --repo "$GITHUB_REPOSITORY" --ref main
+          echo "已触发 deploy-account.yml"
+
+      - name: Verify recovery
+        if: steps.check.outputs.healthy != 'true'
+        env:
+          URL: ${{ steps.site.outputs.url }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 60); do
+            sleep 10
+            if resp="$(curl -fsS --max-time 25 "$URL/api/config" 2>/dev/null)"; then
+              if echo "$resp" | jq -e '.githubAuthRequired == true and .authMode == "password"' >/dev/null; then
+                echo "::notice title=自愈成功::$URL 强制密码登录已恢复"
+                {
+                  echo "## 自愈成功"
+                  echo "- 站点：$URL"
+                  echo "- githubAuthRequired=true, authMode=password"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+          done
+          echo "::error title=自愈失败::复核仍未恢复强制登录，需人工介入"
+          {
+            echo "## 自愈失败，需人工介入"
+            echo "- 站点：$URL"
+            echo "- 已触发 deploy-account.yml，但 10 分钟内复核仍未恢复"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Summary
+        if: steps.check.outputs.healthy == 'true'
+        run: |
+          {
+            echo "## 强制登录巡检通过"
+            echo "- 站点：${{ steps.site.outputs.url }}"
+            echo "- githubAuthRequired=true, authMode=password"
+          } >> "$GITHUB_STEP_SUMMARY"
