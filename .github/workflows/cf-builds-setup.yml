@@ -1,0 +1,92 @@
+name: Setup CF Builds force-auth deploy command
+
+# 一次性任务：把 Cloudflare Workers Builds 的部署命令改为注入 REQUIRE_AUTH=true。
+# 目的：让 CF Git 自动构建这条路径也强制登录，从而 wrangler.toml 可与上游保持一致。
+# 幂等：若命令已含 REQUIRE_AUTH:true 则跳过；只改 deploy_command，不动 build_command。
+# 不打印任何 secret；只用仓库既有 Secrets。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+    steps:
+      - name: Resolve worker tag and current build config
+        id: diag
+        run: |
+          set -euo pipefail
+          API="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}"
+          AUTH="Authorization: Bearer ${CF_API_TOKEN}"
+
+          scripts="$(curl -fsS -H "$AUTH" "$API/workers/scripts")"
+          tag="$(echo "$scripts" | jq -r '.result[] | select(.name=="cloudssh") | .id' | head -1)"
+          if [ -z "$tag" ]; then
+            echo "::error title=未找到 Worker::账号下未找到名为 cloudssh 的 Worker"
+            exit 1
+          fi
+          echo "worker_tag=${tag}" >> "$GITHUB_OUTPUT"
+
+          build="$(curl -fsS -H "$AUTH" "$API/builds/workers/${tag}" 2>/dev/null || true)"
+          if [ -z "$build" ] || [ "$(echo "$build" | jq -r '.success')" != "true" ]; then
+            echo "::error title=未启用 Workers Builds::该 Worker 未连接 Git 自动构建，平台侧无部署命令可改"
+            exit 1
+          fi
+          cmd="$(echo "$build" | jq -r '.result.production_settings.deploy_command // "npx wrangler deploy"')"
+          bcmd="$(echo "$build" | jq -r '.result.production_settings.build_command // "(none)"')"
+          echo "current_deploy_command=${cmd}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## CF Builds 诊断"
+            echo "- Worker tag: ${tag}"
+            echo "- 当前 build command: ${bcmd}"
+            echo "- 当前 deploy command: ${cmd}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Patch deploy command (idempotent)
+        id: patch
+        env:
+          TAG: ${{ steps.diag.outputs.worker_tag }}
+          CMD: ${{ steps.diag.outputs.current_deploy_command }}
+        run: |
+          set -euo pipefail
+          API="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}"
+          AUTH="Authorization: Bearer ${CF_API_TOKEN}"
+
+          if echo "$CMD" | grep -q 'REQUIRE_AUTH:true'; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=无需修改::部署命令已含 REQUIRE_AUTH:true"
+            exit 0
+          fi
+
+          newcmd="${CMD} --var REQUIRE_AUTH:true"
+          body="$(jq -nc --arg c "$newcmd" '{production_settings:{deploy_command:$c}}')"
+          curl -fsS -X PATCH -H "$AUTH" -H "Content-Type: application/json" \
+            -d "$body" "$API/builds/workers/${TAG}" >/dev/null
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "new_deploy_command=${newcmd}" >> "$GITHUB_OUTPUT"
+          echo "::notice title=已更新::部署命令已注入 REQUIRE_AUTH=true"
+
+      - name: Verify
+        env:
+          TAG: ${{ steps.diag.outputs.worker_tag }}
+        run: |
+          set -euo pipefail
+          API="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}"
+          AUTH="Authorization: Bearer ${CF_API_TOKEN}"
+          build="$(curl -fsS -H "$AUTH" "$API/builds/workers/${TAG}")"
+          cmd="$(echo "$build" | jq -r '.result.production_settings.deploy_command')"
+          echo "$cmd" | grep -q 'REQUIRE_AUTH:true' || {
+            echo "::error title=校验失败::部署命令未包含 REQUIRE_AUTH:true"
+            exit 1
+          }
+          {
+            echo "## 校验通过"
+            echo "- 最终 deploy command: ${cmd}"
+            echo "- 强制登录由 Cloudflare 平台侧部署命令注入，wrangler.toml 无需本地改动"
+          } >> "$GITHUB_STEP_SUMMARY"
