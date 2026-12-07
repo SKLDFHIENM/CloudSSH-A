@@ -4,6 +4,13 @@ const REPOS = [
   "SKLDFHIENM/CloudSSH-208",
 ];
 
+// 域名 -> 仓库 硬绑定，杜绝跨站错配
+const SITES = [
+  { host: "s.205.dpdns.org", repo: "SKLDFHIENM/CloudSSH-A" },
+  { host: "s.206.dpdns.org", repo: "SKLDFHIENM/CloudSSH-B" },
+  { host: "s.208.dpdns.org", repo: "SKLDFHIENM/CloudSSH-208" },
+];
+
 const WATCHED = new Set([
   "auth-guard.yml",
   "heartbeat.yml",
@@ -16,7 +23,7 @@ const WATCHED = new Set([
 const API = "https://api.github.com";
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 
-function headers(token) {
+function ghHeaders(token) {
   return {
     Authorization: `Bearer ${token}`,
     Accept: "application/vnd.github+json",
@@ -28,7 +35,7 @@ function headers(token) {
 async function gh(url, token, options = {}) {
   const res = await fetch(url, {
     ...options,
-    headers: { ...headers(token), ...(options.headers || {}) },
+    headers: { ...ghHeaders(token), ...(options.headers || {}) },
   });
   const data = res.status === 204 ? null : await res.json().catch(() => null);
   return { ok: res.ok, status: res.status, data };
@@ -51,19 +58,17 @@ async function ensureWorkflows(repo, token, report) {
   }
 }
 
-async function ensureHeartbeat(repo, token, report) {
-  const cm = await gh(
-    `${API}/repos/${repo}/commits?path=docs/heartbeat.md&per_page=1`,
-    token
-  );
-  let stale = true;
-  if (cm.ok && Array.isArray(cm.data) && cm.data[0]) {
-    const date = cm.data[0].commit?.author?.date;
-    if (date) stale = Date.now() - Date.parse(date) > TWO_DAYS_MS;
-  }
-  if (!stale) return;
-  const d = await gh(
-    `${API}/repos/${repo}/actions/workflows/heartbeat.yml/dispatches`,
+async function isStale(repo, token, path, maxAgeMs) {
+  const cm = await gh(`${API}/repos/${repo}/commits?path=${path}&per_page=1`, token);
+  if (!cm.ok || !Array.isArray(cm.data) || !cm.data[0]) return true;
+  const date = cm.data[0].commit?.author?.date;
+  if (!date) return true;
+  return Date.now() - Date.parse(date) > maxAgeMs;
+}
+
+async function dispatch(repo, token, workflow, report, tag) {
+  const r = await gh(
+    `${API}/repos/${repo}/actions/workflows/${workflow}/dispatches`,
     token,
     {
       method: "POST",
@@ -71,10 +76,47 @@ async function ensureHeartbeat(repo, token, report) {
       body: JSON.stringify({ ref: "main" }),
     }
   );
-  report.push(`${repo}: heartbeat stale -> dispatch ${d.status}`);
+  report.push(`${tag}: dispatch ${repo}/${workflow} -> ${r.status}`);
+  return r.ok || r.status === 204;
 }
 
-async function run(token) {
+async function ensureHeartbeat(repo, token, report) {
+  if (!(await isStale(repo, token, "docs/heartbeat.md", TWO_DAYS_MS))) return;
+  await dispatch(repo, token, "heartbeat.yml", report, "heartbeat-stale");
+}
+
+// 带外巡检：直接回读线上 /api/config，异常则 dispatch deploy-account.yml 重新注入强制登录。
+// 完全不依赖 GitHub 自身的 schedule 调度（已实测其新增工作流 cron 不触发）。
+async function checkLiveAuth(token, report) {
+  for (const site of SITES) {
+    try {
+      const res = await fetch(`https://${site.host}/api/config`, {
+        headers: { "User-Agent": "cloudssh-auth-watchdog", "Cache-Control": "no-cache" },
+        cf: { cacheTtl: 0 },
+      });
+      if (!res.ok) {
+        report.push(`auth-check ${site.host}: HTTP ${res.status}`);
+        continue;
+      }
+      const cfg = await res.json();
+      const required = cfg.githubAuthRequired === true;
+      const mode = cfg.authMode === "password";
+      const hashOk = cfg.passwordHashInvalid !== true;
+      if (required && mode && hashOk) {
+        report.push(`auth-check ${site.host}: OK`);
+        continue;
+      }
+      report.push(
+        `auth-check ${site.host}: ABNORMAL required=${required} mode=${cfg.authMode} hashInvalid=${cfg.passwordHashInvalid} -> heal`
+      );
+      await dispatch(site.repo, token, "deploy-account.yml", report, "auth-heal");
+    } catch (e) {
+      report.push(`auth-check ${site.host}: ERROR ${String(e)}`);
+    }
+  }
+}
+
+async function run(token, opts = {}) {
   const report = [];
   if (!token) {
     report.push("GH_TOKEN missing");
@@ -89,6 +131,9 @@ async function run(token) {
       report.push(`${repo}: unexpected error ${String(e)}`);
     }
   }
+  if (opts.authCheck !== false) {
+    await checkLiveAuth(token, report);
+  }
   report.push("watchdog run complete");
   return report;
 }
@@ -99,13 +144,23 @@ export default {
     console.log(report.join("\n"));
   },
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.searchParams.get("probe") === "1") {
+      const report = [];
+      await checkLiveAuth(env.GH_TOKEN, report);
+      return text(report);
+    }
     if (request.method === "POST") {
       const report = await run(env.GH_TOKEN);
-      return new Response(report.join("\n"), {
-        status: 200,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-      });
+      return text(report);
     }
     return new Response("cloudssh-auth-watchdog", { status: 200 });
   },
 };
+
+function text(lines) {
+  return new Response(lines.join("\n"), {
+    status: 200,
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
+}
