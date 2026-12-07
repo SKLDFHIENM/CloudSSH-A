@@ -4,6 +4,7 @@ name: Repository heartbeat
 # 每天产出一个无害 commit 作为 repository activity，不触发部署、不改代码逻辑。
 # 注意：scheduled workflow 自身的运行不算 repository activity，但 workflow
 # 用 GITHUB_TOKEN 产生的 commit 算（社区追踪数据已验证）。
+# schedule-registration-touch: 2026-12-07T06:41:34Z
 on:
   schedule:
     - cron: "17 4 * * *"   # 每天 UTC 04:17（北京时间 12:17），错开 sync 04:20
