@@ -56,6 +56,34 @@ jobs:
             echo "::notice title=默认值守卫::已恢复顶层 REQUIRE_AUTH=true"
           fi
 
+      - name: Enforce lockout threshold = 3
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/worker/user-db.ts')
+          text = p.read_text()
+          OLD = 'const LOGIN_LOCKOUT_THRESHOLD = 5;'
+          NEW = 'const LOGIN_LOCKOUT_THRESHOLD = 3;'
+          n5, n3 = text.count(OLD), text.count(NEW)
+          if n5 == 1 and n3 == 0:
+              p.write_text(text.replace(OLD, NEW))
+          elif n5 == 0 and n3 == 1:
+              pass
+          else:
+              raise SystemExit(f'unexpected lockout constants: OLD={n5} NEW={n3}')
+          PY
+          if git diff --quiet -- src/worker/user-db.ts; then
+            echo "::notice title=锁定阈值守卫::LOGIN_LOCKOUT_THRESHOLD 已是 3"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add src/worker/user-db.ts
+            git commit -m "chore: restore lockout threshold=3 after sync"
+            git push origin HEAD:main
+            echo "::notice title=锁定阈值守卫::已恢复 LOGIN_LOCKOUT_THRESHOLD=3"
+          fi
+
   trigger:
     needs: repatch
     if: >-
