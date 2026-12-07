@@ -1,0 +1,34 @@
+name: Repository heartbeat
+
+# 防止 GitHub 公开仓库 60 天无活动自动禁用 scheduled workflows。
+# 每周产出一个无害 commit 作为 repository activity，不触发部署、不改代码逻辑。
+on:
+  schedule:
+    - cron: "0 3 * * 1"   # 每周一 11:00 北京时间
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  heartbeat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Touch heartbeat
+        run: |
+          set -euo pipefail
+          printf 'last-heartbeat: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > docs/heartbeat.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/heartbeat.md
+          if git diff --cached --quiet; then
+            echo "::notice title=心跳::内容未变化，跳过提交"
+          else
+            git commit -m "chore: repository heartbeat"
+            git push origin HEAD:main
+            echo "::notice title=心跳::已产出活动提交"
+          fi
