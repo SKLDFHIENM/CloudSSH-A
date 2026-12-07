@@ -34,10 +34,10 @@ async function gh(url, token, options = {}) {
   return { ok: res.ok, status: res.status, data };
 }
 
-async function ensureWorkflows(repo, token) {
+async function ensureWorkflows(repo, token, report) {
   const list = await gh(`${API}/repos/${repo}/actions/workflows?per_page=100`, token);
   if (!list.ok || !list.data || !Array.isArray(list.data.workflows)) {
-    console.error(`${repo}: list workflows failed status=${list.status}`);
+    report.push(`${repo}: list workflows failed status=${list.status}`);
     return;
   }
   for (const w of list.data.workflows) {
@@ -46,12 +46,12 @@ async function ensureWorkflows(repo, token) {
       const r = await gh(`${API}/repos/${repo}/actions/workflows/${w.id}/enable`, token, {
         method: "PUT",
       });
-      console.log(`${repo}: enable ${file} (was ${w.state}) -> ${r.status}`);
+      report.push(`${repo}: enable ${file} (was ${w.state}) -> ${r.status}`);
     }
   }
 }
 
-async function ensureHeartbeat(repo, token) {
+async function ensureHeartbeat(repo, token, report) {
   const cm = await gh(
     `${API}/repos/${repo}/commits?path=docs/heartbeat.md&per_page=1`,
     token
@@ -71,33 +71,40 @@ async function ensureHeartbeat(repo, token) {
       body: JSON.stringify({ ref: "main" }),
     }
   );
-  console.log(`${repo}: heartbeat stale -> dispatch ${d.status}`);
+  report.push(`${repo}: heartbeat stale -> dispatch ${d.status}`);
 }
 
 async function run(token) {
+  const report = [];
   if (!token) {
-    console.error("GH_TOKEN missing");
-    return;
+    report.push("GH_TOKEN missing");
+    return report;
   }
+  report.push(`token present (len=${token.length})`);
   for (const repo of REPOS) {
     try {
-      await ensureWorkflows(repo, token);
-      await ensureHeartbeat(repo, token);
+      await ensureWorkflows(repo, token, report);
+      await ensureHeartbeat(repo, token, report);
     } catch (e) {
-      console.error(`${repo}: unexpected error ${String(e)}`);
+      report.push(`${repo}: unexpected error ${String(e)}`);
     }
   }
-  console.log("watchdog run complete");
+  report.push("watchdog run complete");
+  return report;
 }
 
 export default {
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(run(env.GH_TOKEN));
+    const report = await run(env.GH_TOKEN);
+    console.log(report.join("\n"));
   },
   async fetch(request, env, ctx) {
     if (request.method === "POST") {
-      ctx.waitUntil(run(env.GH_TOKEN));
-      return new Response("watchdog triggered", { status: 200 });
+      const report = await run(env.GH_TOKEN);
+      return new Response(report.join("\n"), {
+        status: 200,
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+      });
     }
     return new Response("cloudssh-auth-watchdog", { status: 200 });
   },
