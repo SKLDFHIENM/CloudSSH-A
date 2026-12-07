@@ -5,7 +5,7 @@ name: Auth guard (force admin password login)
 # 仓库名与域名硬绑定，三份文件字节级一致，结构上杜绝跨站错配。
 on:
   schedule:
-    - cron: "17 * * * *"   # 每小时第 17 分钟，错开整点
+    - cron: "*/15 * * * *"   # 每 15 分钟，尽量缩短外部部署覆盖的暴露窗口
   workflow_dispatch:
 
 permissions:
