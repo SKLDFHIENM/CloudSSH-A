@@ -1,0 +1,6 @@
+name = "cloudssh-auth-watchdog"
+main = "index.js"
+compatibility_date = "2026-12-07"
+
+[triggers]
+crons = ["17 5 * * *"]
