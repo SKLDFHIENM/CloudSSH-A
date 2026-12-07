@@ -33,7 +33,7 @@ const AUTH_METHODS = new Set(['password', 'publickey', 'none']);
 const MAX_JUMP_HOSTS = 3;
 
 // 单管理员密码登录节流（DO 持久化，跨 isolate 权威；指数退避封顶 15 分钟）
-const LOGIN_LOCKOUT_THRESHOLD = 5;
+const LOGIN_LOCKOUT_THRESHOLD = 3;
 const LOGIN_LOCKOUT_BASE_SEC = 60;
 const LOGIN_LOCKOUT_MAX_SEC = 15 * 60;
 
