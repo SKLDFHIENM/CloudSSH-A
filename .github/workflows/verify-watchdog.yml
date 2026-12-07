@@ -1,0 +1,33 @@
+name: Verify auth watchdog
+run-name: Verify auth watchdog (manual)
+
+# 一次性验证工作流：从 GitHub Actions 内部 POST 触发 Cloudflare Worker，
+# 绕过本地网络对 workers.dev 的限制。验证完可保留（仅手动触发，不产生副作用）。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger watchdog
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          SUB=$(curl -sS -X GET \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/subdomain" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("result",{}).get("subdomain",""))')
+          URL="https://cloudssh-auth-watchdog.${SUB}.workers.dev"
+          echo "POST $URL"
+          CODE=$(curl -sS -o /tmp/wd-body -w '%{http_code}' -X POST "$URL")
+          echo "HTTP ${CODE}: $(cat /tmp/wd-body)"
+          [ "$CODE" = "200" ]
+          echo "等待 Worker 异步执行 20s..."
+          sleep 20
