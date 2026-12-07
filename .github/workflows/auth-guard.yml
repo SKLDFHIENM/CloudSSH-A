@@ -3,6 +3,7 @@ name: Auth guard (force admin password login)
 # 专有文件（上游不存在）：定时回读线上 /api/config，异常自动触发 deploy-account.yml 自愈。
 # 只读公开配置 + 调用既有部署工作流；不改 wrangler.toml、不改源码、不打印任何 secret。
 # 仓库名与域名硬绑定，三份文件字节级一致，结构上杜绝跨站错配。
+# schedule-registration-touch: 2026-12-07T06:41:34Z
 on:
   schedule:
     - cron: "*/15 * * * *"   # 每 15 分钟，尽量缩短外部部署覆盖的暴露窗口
