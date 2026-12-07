@@ -3,4 +3,6 @@ main = "index.js"
 compatibility_date = "2026-12-07"
 
 [triggers]
-crons = ["17 5 * * *"]
+# 每 15 分钟带外巡检线上强制登录配置（GitHub 内置 auth-guard 的 cron 实测未触发，
+# 由 Worker 兜底）。错开整点，避开 GitHub Actions 高负载丢弃窗口。
+crons = ["7,22,37,52 * * * *"]
