@@ -1,0 +1,65 @@
+name: Deploy auth watchdog (out-of-band)
+run-name: Deploy auth watchdog
+
+# 带外看门狗：部署到 Cloudflare Worker，用 Cron Trigger 每天检查三个仓库的
+# scheduled workflows 状态，发现被 GitHub 自动禁用（disabled_inactivity）的
+# 关键工作流就通过 REST API 重新启用，并在心跳 commit 超过 2 天未更新时补触发。
+# 该 Worker 不在 GitHub 生态内，不受公开仓库 60 天规则影响。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install wrangler
+        run: npm install -g wrangler@4
+
+      - name: Deploy Worker
+        working-directory: docs/watchdog
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: wrangler deploy --config wrangler.toml
+
+      - name: Inject GitHub token secret
+        working-directory: docs/watchdog
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          # 从未回显的 OAuth token 通过 stdin 注入，不出现在命令行或日志
+          WATCHDOG_GH_TOKEN: ${{ secrets.WATCHDOG_GH_TOKEN }}
+        run: printf '%s' "$WATCHDOG_GH_TOKEN" | wrangler secret put GH_TOKEN
+
+      - name: Smoke test (manual trigger)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          SUB=$(curl -sS -X GET \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/subdomain" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("result",{}).get("subdomain",""))')
+          if [ -z "$SUB" ]; then
+            echo "::warning title=看门狗::无法读取 workers.dev 子域名，跳过主动冒烟（Worker 已部署，Cron 仍会运行）"
+            exit 0
+          fi
+          URL="https://cloudssh-auth-watchdog.${SUB}.workers.dev"
+          echo "::notice title=看门狗::冒烟触发 ${URL}"
+          CODE=$(curl -sS -o /tmp/wd-body -w '%{http_code}' -X POST "$URL")
+          BODY=$(cat /tmp/wd-body)
+          echo "HTTP ${CODE}: ${BODY}"
+          [ "$CODE" = "200" ]
