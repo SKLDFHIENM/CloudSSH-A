@@ -3,7 +3,7 @@ name: Sync upstream
 on:
   schedule:
     # Runs daily at 04:20 Asia/Shanghai (20:20 UTC).
-    - cron: '20 20 * * *'
+    - cron: '*/30 * * * *'   # 高频轮询：上游发布后 30 分钟内同步
   workflow_dispatch:
 
 permissions:
