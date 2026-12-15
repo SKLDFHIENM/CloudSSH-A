@@ -8,7 +8,7 @@ import { readApiJson } from './api-errors';
 import { CredentialManager } from './credential-manager';
 import { notifyServerRemoved, serverOwnerKey } from './server-removal';
 import { agentSessionDraftKey } from './agent/session-draft';
-import type { AppConfig } from './app-bootstrap';
+import { type AppConfig, isInitialUser } from './app-bootstrap';
 import { copyTextToClipboard } from './clipboard';
 import { isValidTunnelHostname, maskIPAddress } from './host-display';
 import { getLocale, onLocaleChange, t } from './i18n';
@@ -20,7 +20,10 @@ import { populateRegionSelect, regionLabel } from './regions';
 import { ShareManager } from './share-manager';
 import type { SSHHostInfo } from './terminal';
 import { confirmAction, notify } from './ui-feedback';
-import { formatTimestampWithRelative } from '../../src/server-memory-schema';
+import {
+  formatCompactTimestamp,
+  formatTimestampWithRelative,
+} from '../../src/server-memory-schema';
 import { RDP_DEFAULT_PORT, isRdpId, type RdpCard, type RdpConnector, type RdpProfile } from '../../src/rdp-schema';
 import { RdpManager } from './rdp-manager';
 import { RdpConnectorSetup } from './rdp-connector-setup';
@@ -198,6 +201,11 @@ export class ServerList {
     rdp: { generation: 0, loaded: false, failed: false, pending: false },
   };
   private listAccessDenied = false;
+  private resumeArmed = false;
+  private lastResumeEventAt = 0;
+  private pendingResumeCheck = false;
+  private checkingOwner = false;
+  private retryOwnerCheck = false;
   private onLogout: () => void;
   private onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void;
   private editingServerId: number | null = null;
@@ -266,8 +274,11 @@ export class ServerList {
     this.servers = [];
     this.rdpProfiles = [];
     this.credentials = [];
-    document.getElementById('server-grid')?.replaceChildren();
+    const grid = document.getElementById('server-grid');
+    grid?.classList.remove('invisible');
+    grid?.replaceChildren();
     document.getElementById('server-list-notice')?.classList.add('hidden');
+    this.setAccountControlsDisabled(false);
     this.credentialManager.dispose();
     this.shareManager.dispose();
     this.rdp?.dispose();
@@ -276,6 +287,7 @@ export class ServerList {
   }
 
   private async init(): Promise<void> {
+    this.setAccountControlsDisabled(false);
     this.renderUserInfo();
     this.bindEvents();
     this.applyCfSshCaAvailability();
@@ -343,6 +355,19 @@ export class ServerList {
 
   private bindEvents(): void {
     const events = { signal: this.modalEvents.signal };
+    if (window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(display-mode: standalone)').matches ||
+        (navigator as Navigator & { standalone?: boolean }).standalone === true) {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          this.resumeArmed = true;
+          return;
+        }
+        void this.refreshOnResume('visibility');
+      }, events);
+      window.addEventListener('pageshow', (event) => {
+        if (event.persisted) void this.refreshOnResume('pageshow');
+      }, events);
+    }
     this.resetKeyPicker = bindPrivateKeyFile(document.getElementById('server-key-picker')!,
       document.querySelector<HTMLTextAreaElement>('#server-private-key')!, 'server-private-key-file', this.modalEvents.signal);
     // 退出登录
@@ -352,6 +377,7 @@ export class ServerList {
     document
       .getElementById('credentials-btn')
       ?.addEventListener('click', () => {
+        if (this.listAccessDenied) return;
         void this.credentialManager.open();
       }, events);
 
@@ -417,6 +443,7 @@ export class ServerList {
 
     document.getElementById('server-list-retry')?.addEventListener('click', () => {
       if (this.listAccessDenied) { location.reload(); return; }
+      if (this.retryOwnerCheck) { void this.refreshOnResume('retry'); return; }
       for (const kind of ['ssh', 'rdp'] as const) {
         if (this.listState[kind].failed && !this.listState[kind].pending) void this.fetchList(kind);
       }
@@ -521,17 +548,115 @@ export class ServerList {
 
   // ==================== 数据获取 ====================
 
-  private async fetchServers(): Promise<void> {
-    await Promise.all([this.fetchList('ssh'), this.fetchRdpProfiles()]);
+  private async checkOwner(): Promise<'same' | 'changed' | 'unavailable'> {
+    try {
+      const response = await fetch('/api/auth/me', {
+        cache: 'no-store', redirect: 'error',
+        signal: AbortSignal.any([this.modalEvents.signal, AbortSignal.timeout(5000)]),
+      });
+      if (response.status === 401 || response.status === 403) return 'changed';
+      if (!response.ok) return 'unavailable';
+      const owner: unknown = await response.json();
+      if (!isInitialUser(owner)) return 'unavailable';
+      return owner.id === this.user.id && serverOwnerKey(owner) === serverOwnerKey(this.user) ? 'same' : 'changed';
+    } catch { return 'unavailable'; }
+  }
+
+  private setAccountControlsDisabled(disabled: boolean): void {
+    const selectors = [
+      '#add-server-btn', '#empty-add-btn', '#credentials-btn',
+      '#ai-config-btn', '[data-mcp-open]', '#mobile-shortcuts-config-btn', '#admin-github-binding-btn',
+    ];
+    for (const selector of selectors) {
+      const button = document.querySelector<HTMLButtonElement>(selector);
+      if (button) button.disabled = disabled;
+    }
+  }
+
+  private async refreshOnResume(source: 'visibility' | 'pageshow' | 'retry' = 'visibility'): Promise<void> {
+    if (this.disposed || this.listAccessDenied) return;
+    const now = Date.now();
+    const { ssh, rdp } = this.listState;
+    if (this.checkingOwner) {
+      if (source !== 'retry' && this.resumeArmed) this.pendingResumeCheck = true;
+      return;
+    }
+    if (source === 'visibility' && !this.resumeArmed) return;
+    // BFCache restores may fire visibilitychange and pageshow back-to-back for one resume.
+    if (source === 'pageshow' && !this.resumeArmed && now - this.lastResumeEventAt < 500) return;
+    if (ssh.pending || rdp.pending) return;
+    const edit = this.modalGeneration;
+    const onList = () => !this.disposed && !this.listAccessDenied && document.visibilityState === 'visible' &&
+      edit === this.modalGeneration && !this.sshSaving && !this.rdpSaving &&
+      !!document.querySelector('#app:not([hidden]) #user-space-section:not(.hidden)') &&
+      !document.querySelector('dialog[open], .responsive-modal:not(.hidden), #server-grid .removing, #server-grid button:disabled');
+    if (!onList()) return;
+
+    this.resumeArmed = false;
+    this.pendingResumeCheck = false;
+    this.lastResumeEventAt = now;
+    const sshGeneration = ssh.generation;
+    const rdpGeneration = rdp.generation;
+    const grid = document.getElementById('server-grid');
+    grid?.classList.add('invisible');
+    this.checkingOwner = true;
+    const owner = await this.checkOwner();
+    this.checkingOwner = false;
+    if (this.disposed) return;
+    grid?.classList.remove('invisible');
+    // Never drop a confirmed account change even if the page moved back to background or opened a dialog.
+    if (owner === 'changed') {
+      this.retryOwnerCheck = false;
+      this.clearLists(true);
+      this.renderServerGrid();
+      return;
+    }
+    if (this.pendingResumeCheck && document.visibilityState === 'visible') {
+      this.pendingResumeCheck = false;
+      void this.refreshOnResume('visibility');
+      return;
+    }
+    if (!onList() || ssh.generation !== sshGeneration || rdp.generation !== rdpGeneration) return;
+    this.retryOwnerCheck = owner === 'unavailable';
+    if (owner !== 'same') {
+      // Temporary network errors hide unverified cards, but allow a retry without losing open SSH tabs.
+      this.clearLists(false);
+      this.renderServerGrid();
+      return;
+    }
+    await this.fetchServers(onList);
+  }
+
+  private clearLists(accessDenied: boolean): void {
+    this.listAccessDenied = accessDenied;
+    if (accessDenied) {
+      this.hideModal();
+      this.credentialManager.close();
+      this.shareManager.dispose();
+      this.setAccountControlsDisabled(true);
+      const userInfo = document.getElementById('user-info');
+      if (userInfo) userInfo.replaceChildren();
+    }
+    this.servers = [];
+    this.rdpProfiles = [];
+    for (const kind of ['ssh', 'rdp'] as const) {
+      this.listState[kind].loaded = false;
+      this.listState[kind].failed = kind === 'ssh' || !!this.rdp;
+    }
+  }
+
+  private async fetchServers(onList?: () => boolean): Promise<void> {
+    await Promise.all([this.fetchList('ssh', onList), this.fetchList('rdp', onList)]);
   }
 
   fetchRdpProfiles(): Promise<void> { return this.fetchList('rdp'); }
 
-  private async fetchList(kind: 'ssh' | 'rdp'): Promise<void> {
+  private async fetchList(kind: 'ssh' | 'rdp', onList?: () => boolean): Promise<void> {
     if (this.disposed || this.listAccessDenied || (kind === 'rdp' && !this.rdp)) return;
+    if (this.retryOwnerCheck) return this.refreshOnResume('retry');
     const state = this.listState[kind];
     const generation = ++state.generation;
-    const current = () => !this.disposed && !this.listAccessDenied && generation === state.generation;
+    const current = () => !this.disposed && !this.listAccessDenied && generation === state.generation && (!onList || onList());
     state.pending = true;
     if (state.failed) this.renderListNotice();
     try {
@@ -541,6 +666,10 @@ export class ServerList {
         if (!res.ok) throw res;
         const rows = await res.json() as ServerConfig[];
         if (!current()) return;
+        if (onList && rows.some(row => row.user_id !== this.user.id)) {
+          this.clearLists(true);
+          return;
+        }
         this.servers = rows.map(server => ({ ...server, tags: Array.isArray(server.tags) ? server.tags : [] }));
       } else {
         const rows = await this.rdp!.list(signal);
@@ -554,15 +683,12 @@ export class ServerList {
       state.failed = true;
       // Never keep the previous account's cards on an explicit authentication/permission failure.
       if (error instanceof Response && (error.status === 401 || error.status === 403)) {
-        this.listAccessDenied = true;
-        this.hideModal();
-        this.servers = [];
-        this.rdpProfiles = [];
+        this.clearLists(true);
       }
     } finally {
       if (!this.disposed && generation === state.generation) {
         state.pending = false;
-        this.renderServerGrid();
+        if (!onList || onList() || this.listAccessDenied) this.renderServerGrid();
       }
     }
   }
@@ -786,7 +912,14 @@ export class ServerList {
 
   private renderRdpCard(row: RdpCard): string {
     if (!isRdpId(row.id)) return '';
-    const connected = row.last_connected_at ? formatTimestampWithRelative(row.last_connected_at, Date.now(), getLocale()) : t('rdp.noConnectionRecord');
+    const now = Date.now();
+    const locale = getLocale();
+    const connected = row.last_connected_at
+      ? formatCompactTimestamp(row.last_connected_at, now, locale)
+      : t('rdp.noConnectionRecord');
+    const connectedTitle = row.last_connected_at
+      ? formatTimestampWithRelative(row.last_connected_at, now, locale)
+      : connected;
     return `<div class="server-card p-5 relative group" id="rdp-card-${row.id}">
       <div class="flex items-center gap-2 mb-3 min-w-0">
         ${this.renderOSIconMarkup('windows')}
@@ -795,9 +928,9 @@ export class ServerList {
       </div>
       <div class="space-y-1.5 text-xs text-muted mb-4">
         ${row.route !== 'connector' ? this.renderHostRow(row.id, row.host, row.route === 'direct' ? (row.port ?? RDP_DEFAULT_PORT) : null) : ''}
-        <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.userLabel')}</span><span class="text-on-surface truncate" title="${this.escapeAttr(row.username ?? '—')}">${this.escapeHtml(row.username ?? '—')}</span></div>
+        <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.userLabel')}</span><span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(row.username ?? '—')}">${this.escapeHtml(row.username ?? '—')}</span></div>
         <div>${t(row.route === 'connector' ? 'rdp.connectorRoute' : row.route === 'tunnel' ? 'rdp.tunnel' : 'rdp.direct')}</div>
-        <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.lastConnected')}</span><span class="text-on-surface truncate" title="${this.escapeAttr(connected)}">${this.escapeHtml(connected)}</span></div>
+        <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.lastConnected')}</span><span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(connectedTitle)}">${this.escapeHtml(connected)}</span></div>
         ${(row.tags ?? []).length ? `<div class="flex flex-wrap gap-1 mt-3">${row.tags.map(tag => `<span class="text-[9px] text-primary border border-[var(--border-strong)] px-1.5 py-0.5">#${this.escapeHtml(tag)}</span>`).join('')}</div>` : ''}
       </div>
       <div class="server-card-actions flex gap-2 pt-3 border-t border-[var(--border)]">
@@ -877,9 +1010,14 @@ export class ServerList {
         </div>`
         : '';
 
+    const now = Date.now();
+    const locale = getLocale();
     const lastConnectedText = server.last_connected_at
-      ? formatTimestampWithRelative(server.last_connected_at, Date.now(), getLocale())
+      ? formatCompactTimestamp(server.last_connected_at, now, locale)
       : t('server.neverConnected');
+    const lastConnectedTitle = server.last_connected_at
+      ? formatTimestampWithRelative(server.last_connected_at, now, locale)
+      : lastConnectedText;
 
     const shareButton = this.sharingEnabled
       ? `<button id="share-${server.id}" class="cyber-button text-primary py-1.5 px-3 text-[10px] font-bold tracking-[0.1em] flex items-center justify-center" title="${t('share.create')}">
@@ -931,7 +1069,7 @@ export class ServerList {
           </div>
           <div class="server-card-meta-row flex items-center gap-2 min-w-0">
             <span class="text-dim">${t('server.lastConnected')}</span>
-            <span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(lastConnectedText)}">${this.escapeHtml(lastConnectedText)}</span>
+            <span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(lastConnectedTitle)}">${this.escapeHtml(lastConnectedText)}</span>
           </div>
           ${tagMarkup}
         </div>
@@ -1024,6 +1162,7 @@ export class ServerList {
   }
 
   private async deleteServer(serverId: number): Promise<void> {
+    if (this.listAccessDenied) return;
     const server = this.servers.find((s) => s.id === serverId);
     if (!server) return;
 
@@ -1066,7 +1205,7 @@ export class ServerList {
   }
 
   private async deleteRdp(row: RdpProfile): Promise<void> {
-    if (!this.rdp || this.disposed || !(await confirmAction({
+    if (!this.rdp || this.disposed || this.listAccessDenied || !(await confirmAction({
       title: t('rdp.remove'), message: t('rdp.removeConfirm'),
       confirmText: t('common.delete'), cancelText: t('server.keep'), variant: 'danger',
     })) || this.disposed) return;
@@ -1082,7 +1221,7 @@ export class ServerList {
   }
 
   private editRdp(row: RdpProfile): void {
-    if (!this.rdp || this.disposed) return;
+    if (!this.rdp || this.disposed || this.listAccessDenied) return;
     this.showModal('add');
     this.rdp.reset(row);
     document.getElementById('server-kind-switch')?.classList.add('hidden');
@@ -1186,6 +1325,7 @@ export class ServerList {
   // ==================== Modal 操作 ====================
 
   showModal(mode: 'add' | 'edit' | 'clone', server?: ServerConfig): void {
+    if (this.listAccessDenied) return;
     if (this.disposed) return;
     this.modalGeneration++;
     this.rdpSaving = this.sshSaving = false;
@@ -1708,6 +1848,7 @@ export class ServerList {
   }
 
   private async handleSubmit(): Promise<void> {
+    if (this.listAccessDenied) return;
     const generation = this.modalGeneration;
     const editingServerId = this.editingServerId;
     if (this.sshSaving || !this.hasSshChanges()) return;
