@@ -51,7 +51,7 @@ jobs:
                    .github/workflows/sync-upstream.yml \
                    .github/workflows/auth-guard.yml; do
             if git cat-file -e "upstream/main:${f}" 2>/dev/null; then
-              echo "::error title=同步守卫失败::上游出现专有文件 ${{f}}，请人工评估后再同步"
+              echo "::error title=同步守卫失败::上游出现专有文件 ${f}，请人工评估后再同步"
               exit 1
             fi
           done
