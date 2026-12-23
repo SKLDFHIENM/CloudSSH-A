@@ -2,10 +2,8 @@ name: RDP Windows connector
 
 on:
   workflow_dispatch:
-  # Production calls both jobs from the gated main deployment, even after a squash.
-  workflow_call:
   push:
-    branches: [test]
+    branches: [test, main]
     paths:
       - 'tools/rdp-peer/**'
       - 'scripts/build-rdp-peer.sh'
@@ -45,7 +43,6 @@ jobs:
           path: dist/rdp-release/
           if-no-files-found: error
           retention-days: 14
-          overwrite: true
   windows-service:
     if: github.repository_owner == 'newbietan'
     runs-on: windows-2025
