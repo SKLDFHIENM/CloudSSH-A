@@ -4,9 +4,13 @@ import { ExpiryReminderPanel } from './expiry-reminders';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { closeAdminGitHubBinding, consumeAdminGitHubReturn, openAdminGitHubBinding } from './admin-github-binding';
 import { ConnectionForm } from './auth-form';
+import { loadKnownHost } from './known-hosts';
 import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
 import { initI18n, onLocaleChange, t } from './i18n';
+import { initLocalFrame, LOCAL_APP } from './local-session';
+import { savedLogin, showLocalInventory } from './local-device-form';
+import { registerLocalSessionHandler } from './local-setup';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
 import { ServerList } from './server-list';
@@ -296,6 +300,7 @@ function deactivateTerminalView(reason: 'leave' | 'server-picker' = 'leave'): vo
 }
 
 function showAuthSection(): boolean {
+  registerLocalSessionHandler(null);
   closeAdminGitHubBinding();
   expiryReminderPanel.close();
   const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement | null;
@@ -346,6 +351,17 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
   mcpManager.setIdentity(serverOwnerKey(user), config.authMode);
   const previousGithubId = currentGithubId;
   isLoggedIn = true;
+  registerLocalSessionHandler(session => {
+    const hostInfo: SSHHostInfo = {
+      host: session.host,
+      port: session.port,
+      username: session.username,
+      isLocal: true,
+    };
+    const { terminal } = showTerminalWithNewTab(session.label, hostInfo);
+    terminal.mount();
+    terminal.connectWithWebSocket(session.socket, hostInfo);
+  });
   currentGithubId = user.github_id;
   tabManager?.setUser(currentGithubId);
   if (previousGithubId !== null && previousGithubId !== currentGithubId) {
@@ -397,7 +413,23 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
     (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => {
       showTerminalFromServer(wsUrl, serverName, hostInfo);
     },
-    config, id => { void rdpWorkspace?.open(id); }
+    config, async (row, signal) => {
+      const login = await savedLogin(row);
+      if (!login || signal.aborted || !isLoggedIn) return;
+      const { host, port, username, authMethod } = row;
+      let known;
+      try { known = await loadKnownHost(host, port, true); }
+      catch { notify(t('local.storageError'), { variant: 'danger' }); return; }
+      if (signal.aborted || !isLoggedIn) return;
+      const { terminal, tab } = showTerminalWithNewTab(row.name || `${username}@${host}`, { host, port, username });
+      try {
+        await terminal.connect({
+          host, port, username, authMethod, password: login.password, privateKey: login.privateKey,
+          expectedFingerprint: known?.fingerprint, expectedHostKeyType: known?.keyType,
+          locationHint: row.region,
+        });
+      } catch { getTabManager().closeTab(tab.id); }
+    }, id => { void rdpWorkspace?.open(id); }
   );
 }
 
@@ -415,7 +447,7 @@ function showConnectionPageConfirmed(): void {
     requestAnimationFrame(() => {
       userThemeSegmentedControl?.refresh();
     });
-    void serverList?.refresh();
+    void serverList?.refresh(tabManager?.hasAnyTab() ? 'ssh-picker' : 'all');
   } else {
     showAuthSection();
   }
@@ -1010,6 +1042,12 @@ function finishAppLoading(): void {
 }
 
 async function init(): Promise<void> {
+  if (LOCAL_APP && location.pathname === '/saved') {
+    initI18n();
+    restoreTheme();
+    await showLocalInventory();
+    return;
+  }
   if (!window.crossOriginIsolated && location.search === '?signin') history.replaceState(null, '', '/' + location.hash);
   if (rdpEntryId()) {
     // The Worker already authenticated this page and checked profile ownership. The iframe,
@@ -1061,6 +1099,10 @@ async function init(): Promise<void> {
   initMobileDrawerButtons();
 
   document.addEventListener('cloudssh:active-terminal-change', () => {
+    const host = tabManager?.getActiveTab()?.hostInfo;
+    // Browser-only cards have no cloud server ID. An unbound terminal still
+    // uses the ordinary account menu until it has a concrete connection target.
+    mcpManager.setTerminalAvailable(!host || (!!host.serverId && !host.isLocal));
     snippetManager.close();
     syncDrawerSegmentedControl();
   });
@@ -1088,6 +1130,20 @@ async function init(): Promise<void> {
   const copyrightYearSpan = document.getElementById('copyright-year');
   if (copyrightYearSpan) {
     copyrightYearSpan.textContent = new Date().getFullYear().toString();
+  }
+
+  if (LOCAL_APP) {
+    // No cloud auth, route parsing, service worker, deep links or credential import on loopback.
+    initLocalFrame();
+    appConfig = { authMode: 'anonymous', githubAuthEnabled: false,
+      githubAuthRequired: false, turnstileEnabled: false };
+    showAuthSection();
+    const title = document.querySelector<HTMLElement>('.auth-connection-title')!;
+    title.dataset.i18n = 'local.title';
+    title.textContent = t('local.title');
+    document.title = 'CloudSSH Local';
+    finishAppLoading();
+    return;
   }
 
   const shareToken = takeShareTokenFromLocation();
