@@ -4,6 +4,13 @@ const REPOS = [
   "SKLDFHIENM/CloudSSH-208",
 ];
 
+const UPSTREAM = "newbietan/CloudSSH";
+const SYNC_WORKFLOWS = {
+  "SKLDFHIENM/CloudSSH-A": "sync-upstream.yml",
+  "SKLDFHIENM/CloudSSH-B": "sync-upstream-standalone.yml",
+  "SKLDFHIENM/CloudSSH-208": "sync-upstream-standalone.yml",
+};
+
 // 域名 -> 仓库 硬绑定，杜绝跨站错配
 const SITES = [
   { host: "s.205.dpdns.org", repo: "SKLDFHIENM/CloudSSH-A" },
@@ -116,6 +123,30 @@ async function checkLiveAuth(token, report) {
   }
 }
 
+// 带外检测上游更新：不依赖 GitHub 定时调度。
+// 用 compare API 判断本地落后上游多少提交（behind_by > 0 才触发同步），
+// 因为合并后本地 HEAD 是 merge commit，SHA 不会等于上游，不能简单比 SHA。
+async function checkUpstreamSync(token, report) {
+  for (const repo of REPOS) {
+    try {
+      const cmp = await gh(`${API}/repos/${repo}/compare/main...${UPSTREAM}:main`, token);
+      if (!cmp.ok || !cmp.data || typeof cmp.data.behind_by !== "number") {
+        report.push(`upstream-check ${repo}: compare failed status=${cmp.status}`);
+        continue;
+      }
+      const behind = cmp.data.behind_by;
+      if (behind === 0) {
+        report.push(`upstream-check ${repo}: up-to-date`);
+        continue;
+      }
+      report.push(`upstream-check ${repo}: behind ${behind} commit(s) -> dispatch ${SYNC_WORKFLOWS[repo]}`);
+      await dispatch(repo, token, SYNC_WORKFLOWS[repo], report, "upstream-sync");
+    } catch (e) {
+      report.push(`upstream-check ${repo}: ERROR ${String(e)}`);
+    }
+  }
+}
+
 async function run(token, opts = {}) {
   const report = [];
   if (!token) {
@@ -130,6 +161,9 @@ async function run(token, opts = {}) {
     } catch (e) {
       report.push(`${repo}: unexpected error ${String(e)}`);
     }
+  }
+  if (opts.syncCheck !== false) {
+    await checkUpstreamSync(token, report);
   }
   if (opts.authCheck !== false) {
     await checkLiveAuth(token, report);
@@ -147,6 +181,7 @@ export default {
     const url = new URL(request.url);
     if (request.method === "GET" && url.searchParams.get("probe") === "1") {
       const report = [];
+      await checkUpstreamSync(env.GH_TOKEN, report);
       await checkLiveAuth(env.GH_TOKEN, report);
       return text(report);
     }
