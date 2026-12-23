@@ -124,23 +124,28 @@ async function checkLiveAuth(token, report) {
 }
 
 // 带外检测上游更新：不依赖 GitHub 定时调度。
-// 用 compare API 判断本地落后上游多少提交（behind_by > 0 才触发同步），
-// 因为合并后本地 HEAD 是 merge commit，SHA 不会等于上游，不能简单比 SHA。
+// 检查上游 HEAD 的 commit SHA 是否存在于本地仓库历史（merge 后必然包含），
+// 404 表示落后，立即 dispatch 对应同步工作流。不能简单比较 HEAD SHA（merge commit 永不等）。
 async function checkUpstreamSync(token, report) {
+  const head = await gh(`${API}/repos/${UPSTREAM}/commits/main`, token);
+  if (!head.ok || !head.data || !head.data.sha) {
+    report.push(`upstream-check ${UPSTREAM}: read HEAD failed status=${head.status}`);
+    return;
+  }
+  const sha = head.data.sha;
   for (const repo of REPOS) {
     try {
-      const cmp = await gh(`${API}/repos/${repo}/compare/main...${UPSTREAM}:main`, token);
-      if (!cmp.ok || !cmp.data || typeof cmp.data.behind_by !== "number") {
-        report.push(`upstream-check ${repo}: compare failed status=${cmp.status}`);
-        continue;
-      }
-      const behind = cmp.data.behind_by;
-      if (behind === 0) {
+      const has = await gh(`${API}/repos/${repo}/commits/${sha}`, token);
+      if (has.ok) {
         report.push(`upstream-check ${repo}: up-to-date`);
         continue;
       }
-      report.push(`upstream-check ${repo}: behind ${behind} commit(s) -> dispatch ${SYNC_WORKFLOWS[repo]}`);
-      await dispatch(repo, token, SYNC_WORKFLOWS[repo], report, "upstream-sync");
+      if (has.status === 404) {
+        report.push(`upstream-check ${repo}: behind upstream (${sha.slice(0,7)}) -> dispatch ${SYNC_WORKFLOWS[repo]}`);
+        await dispatch(repo, token, SYNC_WORKFLOWS[repo], report, "upstream-sync");
+      } else {
+        report.push(`upstream-check ${repo}: check failed status=${has.status}`);
+      }
     } catch (e) {
       report.push(`upstream-check ${repo}: ERROR ${String(e)}`);
     }
