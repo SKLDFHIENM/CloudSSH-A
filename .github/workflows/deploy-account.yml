@@ -53,6 +53,11 @@ jobs:
       - name: Build frontend
         run: pnpm run build:frontend
 
+      # 本地增强（非上游文件）：向生成的 HTML 注入"站点已更新→点击刷新"提示脚本，
+      # 不改上游源码，避免上游合并冲突导致自动同步中断。
+      - name: Inject site-update reload hint
+        run: node scripts/local/inject-reload-hint.js
+
       # 不修改 wrangler.toml；强制登录仅在部署时注入。
       - name: Deploy Worker (force auth via --var)
         env:
